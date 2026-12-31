@@ -28,19 +28,30 @@ internal sealed class SelfHostedDurableEntityClient : DurableEntityClient
 
     public override async Task<CleanEntityStorageResult> CleanEntityStorageAsync(CleanEntityStorageRequest? request = null, bool continueUntilComplete = true, CancellationToken cancellation = default)
     {
-        var result = await entityBackendQueries
-            .CleanEntityStorageAsync(new EntityBackendQueries.CleanEntityStorageRequest()
-            {
-                RemoveEmptyEntities = request?.RemoveEmptyEntities ?? true,
-                ReleaseOrphanedLocks = request?.ReleaseOrphanedLocks ?? true,
-                ContinuationToken = request?.ContinuationToken,
-            }, cancellation);
+        var continuationToken = request?.ContinuationToken;
+        var emptyEntitiesRemoved = 0;
+        var orphanedLocksReleased = 0;
+
+        do
+        {
+            var result = await entityBackendQueries
+                .CleanEntityStorageAsync(new EntityBackendQueries.CleanEntityStorageRequest()
+                {
+                    RemoveEmptyEntities = request?.RemoveEmptyEntities ?? true,
+                    ReleaseOrphanedLocks = request?.ReleaseOrphanedLocks ?? true,
+                    ContinuationToken = continuationToken,
+                }, cancellation);
+
+            continuationToken = result.ContinuationToken;
+            emptyEntitiesRemoved += result.EmptyEntitiesRemoved;
+            orphanedLocksReleased += result.OrphanedLocksReleased;
+        } while (continueUntilComplete && continuationToken is not null);
 
         return new CleanEntityStorageResult()
         {
-            ContinuationToken = result.ContinuationToken,
-            EmptyEntitiesRemoved = result.EmptyEntitiesRemoved,
-            OrphanedLocksReleased = result.OrphanedLocksReleased,
+            ContinuationToken = continuationToken,
+            EmptyEntitiesRemoved = emptyEntitiesRemoved,
+            OrphanedLocksReleased = orphanedLocksReleased,
         };
     }
 
@@ -132,9 +143,22 @@ internal sealed class SelfHostedDurableEntityClient : DurableEntityClient
             return null;
         }
 
-        return new EntityMetadata<T>(
-            metadata.Value.EntityId.ToExtended(),
-            dataConverter.Deserialize<T>(metadata.Value.SerializedState))
+        var id = metadata.Value.EntityId.ToExtended();
+        var serializedState = metadata.Value.SerializedState;
+
+        // the state was not requested or does not exist; deserializing null
+        // throws when T is a value type
+        if (serializedState is null)
+        {
+            return new EntityMetadata<T>(id)
+            {
+                LastModifiedTime = metadata.Value.LastModifiedTime,
+                BacklogQueueSize = metadata.Value.BacklogQueueSize,
+                LockedBy = metadata.Value.LockedBy,
+            };
+        }
+
+        return new EntityMetadata<T>(id, dataConverter.Deserialize<T>(serializedState))
         {
             LastModifiedTime = metadata.Value.LastModifiedTime,
             BacklogQueueSize = metadata.Value.BacklogQueueSize,

@@ -1,5 +1,7 @@
-﻿using DurableTask.AspNetCore.Utilize;
+﻿using DurableTask.AspNetCore.Extensions;
+using DurableTask.AspNetCore.Utilize;
 using DurableTask.Core;
+using DurableTask.Core.Command;
 using DurableTask.Core.Entities;
 using DurableTask.Core.Entities.OperationFormat;
 using DurableTask.Core.History;
@@ -24,14 +26,18 @@ internal sealed class WorkerDispatcherMiddleware : IWorkerDispatcherMiddleware
 {
     private readonly IServiceProvider serviceProvider;
     private readonly DurableTaskShimFactory taskShimFactory;
+    private readonly ILogger logger;
 
     public WorkerDispatcherMiddleware(
         IServiceProvider serviceProvider,
         ILoggerFactory loggerFactory,
-        IOptions<DurableTaskWorkerOptions> options)
+        IOptionsMonitor<DurableTaskWorkerOptions> options,
+        SelfHostedWorkerRegistration? registration = null)
     {
-        taskShimFactory = new DurableTaskShimFactory(options.Value, loggerFactory);
+        taskShimFactory = new DurableTaskShimFactory(
+            options.Get(registration?.Name ?? Options.DefaultName), loggerFactory);
         this.serviceProvider = serviceProvider;
+        logger = loggerFactory.CreateLogger<WorkerDispatcherMiddleware>();
     }
 
     public async Task ActivityMiddleware(
@@ -51,7 +57,15 @@ internal sealed class WorkerDispatcherMiddleware : IWorkerDispatcherMiddleware
 
         await using var scope = serviceProvider.CreateAsyncScope();
         if (!factory.TryCreateActivity(scheduledEvent.Name, scope.ServiceProvider, out var activity))
-            throw new InvalidOperationException($"Activity {scheduledEvent.Name} not found.");
+        {
+            var failure = CreateNotFoundFailure("Activity", scheduledEvent.Name);
+            context.SetProperty(new ActivityExecutionResult
+            {
+                ResponseEvent = new TaskFailedEvent(
+                    -1, scheduledEvent.EventId, failure.ErrorMessage, null, failure)
+            });
+            return;
+        }
 
         var taskActivity = taskShimFactory.CreateActivity(scheduledEvent.Name, activity);
         var taskContext = new TaskContext(instance);
@@ -69,26 +83,13 @@ internal sealed class WorkerDispatcherMiddleware : IWorkerDispatcherMiddleware
         DispatchMiddlewareContext context,
         Func<Task> next)
     {
-        var runtimeState = context.GetProperty<OrchestrationRuntimeState>();
         await using var scope = serviceProvider.CreateAsyncScope();
 
-        if (!factory.TryCreateOrchestrator(runtimeState.Name, scope.ServiceProvider, out var orchestrator))
-            throw new InvalidOperationException($"Orchestration {runtimeState.Name} not found.");
-
-        var parent = runtimeState.ParentInstance switch
-        {
-            { } p => new ParentOrchestrationInstance(new TaskName(p.Name), p.OrchestrationInstance.InstanceId),
-            _ => null
-        };
-
-        var taskOrchestration = taskShimFactory.CreateOrchestration(runtimeState.Name, orchestrator, parent);
-        var result = new TaskOrchestrationExecutor(
-                runtimeState,
-                taskOrchestration,
-                BehaviorOnContinueAsNew.Carryover,
-                context.GetProperty<TaskOrchestrationEntityParameters>(),
-                ErrorPropagationMode.UseFailureDetails)
-            .Execute();
+        var result = ExecuteOrchestration(
+            factory,
+            scope.ServiceProvider,
+            context.GetProperty<OrchestrationRuntimeState>(),
+            context.GetProperty<TaskOrchestrationEntityParameters>());
 
         context.SetProperty(result);
         await next();
@@ -98,22 +99,91 @@ internal sealed class WorkerDispatcherMiddleware : IWorkerDispatcherMiddleware
     {
         await using var scope = serviceProvider.CreateAsyncScope();
 
-        var request = context.GetProperty<EntityBatchRequest>();
-        var parts = request.InstanceId?.Split("@") ?? [];
+        var result = await ExecuteEntityBatchAsync(
+            factory,
+            scope.ServiceProvider,
+            context.GetProperty<EntityBatchRequest>());
 
-        if (parts.Length < 3)
-            throw new InvalidOperationException($"entity {request.InstanceId} name is invalud.");
-        
-        var name = parts[1];
-        var key = parts[2];
-        var entityId = new EntityId(name, key);
-
-        if (!factory.TryCreateEntity(name, scope.ServiceProvider, out var entity))
-            throw new InvalidOperationException($"entity {request.InstanceId} not found.");
-
-        var shim = taskShimFactory.CreateEntity(name, entity, entityId);
-        var batchResult = await shim.ExecuteOperationBatchAsync(request);
-        context.SetProperty(batchResult);
+        context.SetProperty(result);
         await next();
+    }
+
+    private OrchestratorExecutionResult ExecuteOrchestration(
+        IDurableTaskFactory2 factory,
+        IServiceProvider services,
+        OrchestrationRuntimeState runtimeState,
+        TaskOrchestrationEntityParameters? entityParameters)
+    {
+        if (!factory.TryCreateOrchestrator(runtimeState.Name, services, out var orchestrator))
+        {
+            var failure = CreateNotFoundFailure("Orchestrator", runtimeState.Name);
+            return new OrchestratorExecutionResult
+            {
+                Actions =
+                [
+                    new OrchestrationCompleteOrchestratorAction
+                    {
+                        Id = -1,
+                        OrchestrationStatus = OrchestrationStatus.Failed,
+                        Result = failure.ErrorMessage,
+                        FailureDetails = failure
+                    }
+                ]
+            };
+        }
+
+        var parent = runtimeState.ParentInstance switch
+        {
+            { } p => new ParentOrchestrationInstance(new TaskName(p.Name), p.OrchestrationInstance.InstanceId),
+            _ => null
+        };
+
+        var taskOrchestration = taskShimFactory.CreateOrchestration(runtimeState.Name, orchestrator, parent);
+        return new TaskOrchestrationExecutor(
+                runtimeState,
+                taskOrchestration,
+                BehaviorOnContinueAsNew.Carryover,
+                entityParameters,
+                ErrorPropagationMode.UseFailureDetails)
+            .Execute();
+    }
+
+    private async Task<EntityBatchResult> ExecuteEntityBatchAsync(
+        IDurableTaskFactory2 factory,
+        IServiceProvider services,
+        EntityBatchRequest request)
+    {
+        var entityId = EntityId.Parse(request.InstanceId);
+
+        if (!factory.TryCreateEntity(entityId.Name, services, out var entity))
+        {
+            // fail every operation in the batch and leave the entity state untouched
+            var failure = CreateNotFoundFailure("Entity", entityId.Name);
+            return new EntityBatchResult
+            {
+                Results = (request.Operations ?? [])
+                    .Select(_ => new OperationResult { FailureDetails = failure })
+                    .ToList(),
+                Actions = [],
+                EntityState = request.EntityState
+            };
+        }
+
+        return await taskShimFactory
+            .CreateEntity(entityId.Name, entity, entityId)
+            .ExecuteOperationBatchAsync(request);
+    }
+
+    private FailureDetails CreateNotFoundFailure(string taskType, string? name)
+    {
+        var kind = taskType.ToLowerInvariant();
+        logger.LogError("No {Kind} task named '{Name}' is registered with this worker.", kind, name);
+
+        return new FailureDetails(
+            $"{taskType}TaskNotFound",
+            $"No {kind} task named '{name}' was found.",
+            stackTrace: null,
+            innerFailure: null,
+            isNonRetriable: true);
     }
 }

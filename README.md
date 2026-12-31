@@ -43,7 +43,7 @@ using Microsoft.DurableTask.Worker;
 builder.Services.AddDurableTaskWorker(builder =>
 {
     builder
-        .AddTasks(r => r.AddAllGeneratedTasks());
+        .AddTasks(r => r.AddAllGeneratedTasks())
         .UseSelfHosted();
 });
 
@@ -85,6 +85,13 @@ public sealed class MyCounterEntity : TaskEntity<int>
 ```
 
 For more detailed examples, check out the samples folder.
+
+## Supported Features and Limits
+
+- **Concurrency:** set the limits on your orchestration service (for example `MaxConcurrentTaskActivityWorkItems`). `DurableTaskWorkerOptions.Concurrency` is ignored, and a warning is logged if you change it.
+- **Versioning:** `UseVersioning` is supported on the worker.
+- **Recursive terminate and purge:** `TerminateInstanceAsync` and `PurgeInstanceAsync` support `Recursive`. Sub-orchestrations are found through the history of the current execution, so ones started before a `ContinueAsNew`, or while the call is running, can be missed. Purge skips sub-orchestrations that are still running. `PurgeAllInstancesAsync` does not support `Recursive`.
+- **Rewind:** `RewindInstanceAsync` works when the orchestration service supports it, such as Azure Storage.
 
 ## Under the Hood
 
