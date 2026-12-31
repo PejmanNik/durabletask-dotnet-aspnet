@@ -1,5 +1,6 @@
 ﻿using DurableTask.AspNetCore.Utilize;
 using DurableTask.Core;
+using DurableTask.Core.Settings;
 using Microsoft.DurableTask.Client;
 using Microsoft.DurableTask.Converters;
 using Microsoft.DurableTask.Worker;
@@ -25,7 +26,16 @@ public static class ServiceCollectionExtensions
         Func<IServiceProvider, TIOrchestrationService> orchestrationServiceFactory)
         where TIOrchestrationService : IOrchestrationService, IOrchestrationServiceClient
     {
-        return services.AddSelfHostedDurableTaskHub(orchestrationServiceFactory, orchestrationServiceFactory);
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(orchestrationServiceFactory);
+
+        // The worker and the client must share one instance. It is registered through a private holder,
+        // so a factory that resolves TIOrchestrationService from the container does not recurse.
+        services.AddSingleton(sp => new SharedOrchestrationService<TIOrchestrationService>(orchestrationServiceFactory(sp)));
+
+        return services.AddSelfHostedDurableTaskHub(
+            sp => sp.GetRequiredService<SharedOrchestrationService<TIOrchestrationService>>().Instance,
+            sp => sp.GetRequiredService<SharedOrchestrationService<TIOrchestrationService>>().Instance);
     }
 
     public static IServiceCollection AddSelfHostedDurableTaskHub<TIOrchestrationService, TIOrchestrationServiceClient>(
@@ -50,11 +60,35 @@ public static class ServiceCollectionExtensions
                 orchestrationServiceFactory(sp),
                 new ShimOrchestrationObjectManager(),
                 new ShimActivityObjectManager(),
+                BuildVersioningSettings(sp),
                 sp.GetService<ILoggerFactory>())
             )
             .AddSingleton(BuildDataConverter)
-            .Configure<DurableTaskWorkerOptions>(o => { o.EnableEntitySupport = true; })
-            .Configure<DurableTaskClientOptions>(o => { o.EnableEntitySupport = true; });
+            .ConfigureAll<DurableTaskWorkerOptions>(o => { o.EnableEntitySupport = true; })
+            .ConfigureAll<DurableTaskClientOptions>(o => { o.EnableEntitySupport = true; });
+    }
+
+    private static VersioningSettings? BuildVersioningSettings(IServiceProvider sp)
+    {
+        var name = sp.GetService<SelfHostedWorkerRegistration>()?.Name ?? Options.DefaultName;
+        var versioning = sp.GetRequiredService<IOptionsMonitor<DurableTaskWorkerOptions>>().Get(name).Versioning;
+        if (versioning is null) return null;
+
+        return new VersioningSettings
+        {
+            Version = versioning.Version,
+            MatchStrategy = versioning.MatchStrategy switch
+            {
+                DurableTaskWorkerOptions.VersionMatchStrategy.Strict => VersioningSettings.VersionMatchStrategy.Strict,
+                DurableTaskWorkerOptions.VersionMatchStrategy.CurrentOrOlder => VersioningSettings.VersionMatchStrategy.CurrentOrOlder,
+                _ => VersioningSettings.VersionMatchStrategy.None
+            },
+            FailureStrategy = versioning.FailureStrategy switch
+            {
+                DurableTaskWorkerOptions.VersionFailureStrategy.Fail => VersioningSettings.VersionFailureStrategy.Fail,
+                _ => VersioningSettings.VersionFailureStrategy.Reject
+            }
+        };
     }
 
     private static CoreDataConverterShim BuildDataConverter(IServiceProvider sp)
@@ -63,4 +97,6 @@ public static class ServiceCollectionExtensions
         if (options?.Value.DataConverter is null) return new CoreDataConverterShim(JsonDataConverter.Default);
         return new CoreDataConverterShim(options.Value.DataConverter);
     }
+
+    private sealed record SharedOrchestrationService<T>(T Instance);
 }

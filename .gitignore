@@ -361,3 +361,14 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
+
+# macOS and editors
+.DS_Store
+.idea/
+.vscode/
+
+# Azurite data
+AzuriteConfig
+__azurite_*
+__blobstorage__/
+__queuestorage__/

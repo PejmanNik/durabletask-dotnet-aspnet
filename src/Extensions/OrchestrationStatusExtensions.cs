@@ -40,4 +40,10 @@ internal static class OrchestrationStatusExtensions
         };
 #pragma warning restore CS0618 // Type or member is obsolete
     }
+
+    public static bool IsTerminal(this OrchestrationStatus status)
+        => status is OrchestrationStatus.Completed
+            or OrchestrationStatus.Failed
+            or OrchestrationStatus.Canceled
+            or OrchestrationStatus.Terminated;
 }
